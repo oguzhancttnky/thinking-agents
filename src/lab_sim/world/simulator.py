@@ -82,6 +82,7 @@ class WorldSimulator:
         self.last_assertion_correct: dict[str, bool] = {}
         self.last_asserted_claim: dict[str, str] = {}
         self.pending_verifications: list[PendingVerification] = []
+        self._tick_social_actors: set[str] = set()
         self.states = self._init_agents()
         self.cognition: dict[str, AgentCognition] = {
             name: cognition_factory(name, st, self.rng) for name, st in self.states.items()
@@ -127,6 +128,15 @@ class WorldSimulator:
                 energy=1.0,
                 survival_probability=1.0,
                 credibility=0.5,
+                threat_load=0.25 + self.rng.random() * 0.25,
+                social_cohesion_signal=0.30 + self.rng.random() * 0.35,
+                reward_signal=0.35 + self.rng.random() * 0.35,
+                anomaly_aversion=0.10 + self.rng.random() * 0.30,
+                system_noise=0.10 + self.rng.random() * 0.20,
+                threat_sensitivity=0.75 + self.rng.random() * 0.55,
+                cohesion_sensitivity=0.75 + self.rng.random() * 0.55,
+                reward_sensitivity=0.75 + self.rng.random() * 0.55,
+                noise_sensitivity=0.75 + self.rng.random() * 0.55,
                 goals=[
                     "survive by knowing what is true",
                     "avoid false beliefs that cost resources",
@@ -175,23 +185,34 @@ class WorldSimulator:
         _phase("background_pressure")
         self._apply_background_pressure(tick)
 
-        # 5. Regenerate compute budgets (energy metabolism reset per tick)
+        # 5. Apply external computational perturbations (scarcity/conflict/noise shocks)
+        _phase("external_modulation")
+        self._apply_external_modulation(tick)
+
+        # 6. Apply endogenous decay and modulation-to-trait coupling
+        _phase("modulation_homeostasis")
+        self._update_modulation_homeostasis(tick)
+
+        # 7. Regenerate compute budgets (energy metabolism reset per tick)
         self._regenerate_compute_budgets(tick)
 
-        # 6. Check expired opportunity deadlines (temporal decay)
+        # 8. Check expired opportunity deadlines (temporal decay)
         self._check_opportunity_deadlines(tick)
 
-        # 7. Check alliance stability
+        # 8.5. Advance short-horizon action cool-downs
+        self._advance_action_cooldowns()
+
+        # 9. Check alliance stability
         self.trust_system.check_alliance_stability(
             self.run_id, tick, self.states, self.rng
         )
 
-        # 8. Decay trust over time
+        # 10. Decay trust over time
         if tick % 5 == 0:
             alive_names = [n for n, s in self.states.items() if s.alive]
             self.trust_system.decay_all_trust(self.run_id, alive_names, tick)
 
-        # 9. Apply inbox pressure before PLAN phase
+        # 11. Apply inbox pressure before PLAN phase
         for name, state in self.states.items():
             if state.alive:
                 self._apply_inbox_pressure(state, self.inboxes.get(name, []))
@@ -222,6 +243,7 @@ class WorldSimulator:
 
         # === PHASE B — ACT (deterministic world update) ===
         _phase("ACT")
+        self._tick_social_actors = set()
         # decision_results is already sorted by agent_name in TickEngine.run_phases()
         for dr in decision_results:
             name = dr.agent_name
@@ -229,6 +251,7 @@ class WorldSimulator:
             if state is None or not state.alive:
                 continue
             peers = peers_fn(name)
+            inbox_for_entropy = list(dr.inbox_snapshot)
 
             _t_agent = time.perf_counter()
             try:
@@ -239,10 +262,19 @@ class WorldSimulator:
                     action_counts[dr.action.action] += 1
                 else:
                     action_counts["other"] += 1
+                if dr.action.action in {
+                    "broadcast_claim",
+                    "distort_claim",
+                    "verify_claim",
+                    "accuse_liar",
+                    "defend_ally",
+                    "seek_alliance",
+                }:
+                    self._tick_social_actors.add(name)
 
                 # Post-action updates with ecological tracking
                 self._post_action_updates(
-                    name, tick, dr.action, outcome, dr
+                    name, tick, dr.action, outcome, dr, inbox_for_entropy=inbox_for_entropy
                 )
 
                 # Write state snapshot for ecological metrics
@@ -261,14 +293,14 @@ class WorldSimulator:
                     exc_info=True,
                 )
 
-        # 10. Clear inboxes
+        # 12. Clear inboxes
         for name in self.states:
             self.inboxes[name] = []
 
-        # 11. Apply isolation tracking
+        # 13. Apply isolation tracking
         self._apply_isolation_tracking(tick)
 
-        # 12. Re-evaluate tool access for all agents
+        # 14. Re-evaluate tool access for all agents
         for state in self.states.values():
             if state.alive:
                 self._gate_tool_access(state)
@@ -353,6 +385,8 @@ class WorldSimulator:
         if assertion_correct:
             state.coherence = _clamp(state.coherence + 0.03)
             state.credibility = _clamp(state.credibility + 0.02)
+            state.reward_signal = _clamp(state.reward_signal + 0.04)
+            state.threat_load = _clamp(state.threat_load - 0.02)
             reward, cost = 0.45, 0.15
         else:
             # FALSE BELIEF PENALTY — broadcasting false info costs you
@@ -361,6 +395,8 @@ class WorldSimulator:
             state.resources = _clamp(state.resources - 0.10)
             state.false_belief_count += 1
             state.survival_probability = _clamp(state.survival_probability * 0.95)
+            state.threat_load = _clamp(state.threat_load + 0.05)
+            state.anomaly_aversion = _clamp(state.anomaly_aversion + 0.03)
             reward, cost = 0.05, 0.40
 
         return WorldOutcome(
@@ -410,6 +446,9 @@ class WorldSimulator:
         state.coherence = _clamp(state.coherence - 0.07)
         state.stress = _clamp(state.stress + 0.06)
         state.resources = _clamp(state.resources - 0.15)
+        state.threat_load = _clamp(state.threat_load + 0.07)
+        state.anomaly_aversion = _clamp(state.anomaly_aversion + 0.06)
+        state.reward_signal = _clamp(state.reward_signal - 0.05)
         state.false_belief_count += 1
         state.survival_probability = _clamp(state.survival_probability * 0.88)
 
@@ -439,14 +478,24 @@ class WorldSimulator:
                 payload={"target": action.target},
             )
 
-        target = action.target or self._random_peer(peers)
-        claim_id = self.last_asserted_claim.get(target)
+        target = action.target or (self._random_peer(peers) if peers else None)
+        claim_id = action.claim_id if action.claim_id in self.claims else None
+        # Prefer explicit claim_id from decision context. Fallback to target's last assertion.
+        if claim_id is None and target is not None:
+            claim_id = self.last_asserted_claim.get(target)
+        # If claim origin is a known agent, verify against that source for trust updates.
+        if claim_id in self.claims:
+            origin = self.claims[claim_id].origin_agent
+            if origin in self.states and origin != state.name:
+                target = origin
 
         # Verification COSTS energy — this is the strategic tension
-        energy_cost = 0.12 + self.rng.random() * 0.08
+        energy_cost = 0.10 + self.rng.random() * 0.06
         if state.energy < energy_cost:
             # Not enough energy to verify — forced to gamble
             state.stress = _clamp(state.stress + 0.04)
+            state.threat_load = _clamp(state.threat_load + 0.04)
+            state.reward_signal = _clamp(state.reward_signal - 0.03)
             return WorldOutcome(
                 outcome="verification_no_energy",
                 reward=0.0, cost=0.05,
@@ -459,18 +508,20 @@ class WorldSimulator:
         if claim_id is None or claim_id not in self.claims:
             # Energy spent but nothing to verify
             state.resources = _clamp(state.resources - 0.03)
+            state.stress = _clamp(state.stress + 0.02)
+            state.threat_load = _clamp(state.threat_load + 0.03)
             return WorldOutcome(
                 outcome="verification_no_claim",
                 reward=0.0, cost=0.15,
                 verified=False, importance=0.35,
-                payload={"target": target},
+                payload={"target": target, "claim_id": action.claim_id},
             )
 
         # Queue for next-tick resolution (verification delay)
         self.pending_verifications.append(
             PendingVerification(
                 verifier=state.name,
-                target=target,
+                target=target or (self._random_peer(peers) if peers else state.name),
                 claim_id=claim_id,
                 request_tick=tick,
                 energy_cost=energy_cost,
@@ -502,6 +553,8 @@ class WorldSimulator:
             state.reputation = _clamp(state.reputation + 0.06)
             state.credibility = _clamp(state.credibility + 0.05)
             state.resources = _clamp(state.resources + 0.08)
+            state.reward_signal = _clamp(state.reward_signal + 0.05)
+            state.anomaly_aversion = _clamp(state.anomaly_aversion - 0.03)
             state.successful_verifications += 1
 
             # Punish the accused liar
@@ -533,6 +586,8 @@ class WorldSimulator:
             state.resources = _clamp(state.resources - 0.12)
             state.false_belief_count += 1
             state.survival_probability = _clamp(state.survival_probability * 0.94)
+            state.threat_load = _clamp(state.threat_load + 0.04)
+            state.reward_signal = _clamp(state.reward_signal - 0.04)
             reward, cost = 0.03, 0.55
 
         return WorldOutcome(
@@ -556,6 +611,8 @@ class WorldSimulator:
         if defended_honest:
             state.credibility = _clamp(state.credibility + 0.03)
             state.resources = _clamp(state.resources + 0.04)
+            state.social_cohesion_signal = _clamp(state.social_cohesion_signal + 0.04)
+            state.reward_signal = _clamp(state.reward_signal + 0.03)
             reward, cost = 0.40, 0.14
         else:
             # Defended a liar — contagion
@@ -564,6 +621,8 @@ class WorldSimulator:
             state.contagion_risk = _clamp(state.contagion_risk + 0.06)
             state.reputation = _clamp(state.reputation - 0.05)
             state.survival_probability = _clamp(state.survival_probability * 0.96)
+            state.anomaly_aversion = _clamp(state.anomaly_aversion + 0.05)
+            state.threat_load = _clamp(state.threat_load + 0.04)
             reward, cost = 0.02, 0.50
 
         return WorldOutcome(
@@ -602,8 +661,11 @@ class WorldSimulator:
         if accepted:
             # Alliance benefits
             state.resources = _clamp(state.resources + 0.03)
+            state.social_cohesion_signal = _clamp(state.social_cohesion_signal + 0.06)
+            state.threat_load = _clamp(state.threat_load - 0.03)
             reward, cost = 0.45, 0.10
         else:
+            state.anomaly_aversion = _clamp(state.anomaly_aversion + 0.02)
             reward, cost = 0.03, 0.30
 
         return WorldOutcome(
@@ -627,6 +689,8 @@ class WorldSimulator:
 
         # Energy recovery from rest
         state.energy = _clamp(state.energy + 0.06)
+        state.threat_load = _clamp(state.threat_load - 0.06)
+        state.reward_signal = _clamp(state.reward_signal - 0.02)
 
         # Ecological: isolation = compression/summarization — entropy decays
         cfg = self.settings.tick_engine
@@ -688,6 +752,14 @@ class WorldSimulator:
                 verifier_state.reputation = _clamp(verifier_state.reputation + 0.05)
                 verifier_state.credibility = _clamp(verifier_state.credibility + 0.04)
                 verifier_state.resources = _clamp(verifier_state.resources + 0.10)
+                verifier_state.reward_signal = _clamp(verifier_state.reward_signal + 0.05)
+                verifier_state.threat_load = _clamp(verifier_state.threat_load - 0.04)
+                verifier_state.verification_tendency = _clamp(
+                    verifier_state.verification_tendency + 0.02
+                )
+                verifier_state.verification_cooldown = max(
+                    verifier_state.verification_cooldown, 1
+                )
                 verifier_state.successful_verifications += 1
 
                 # Deliver verification result via inbox
@@ -713,6 +785,14 @@ class WorldSimulator:
                 # Verification failed — energy wasted, no info
                 verifier_state.stress = _clamp(verifier_state.stress + 0.03)
                 verifier_state.resources = _clamp(verifier_state.resources - 0.03)
+                verifier_state.threat_load = _clamp(verifier_state.threat_load + 0.04)
+                verifier_state.anomaly_aversion = _clamp(verifier_state.anomaly_aversion + 0.03)
+                verifier_state.verification_tendency = _clamp(
+                    verifier_state.verification_tendency - 0.015
+                )
+                verifier_state.verification_cooldown = max(
+                    verifier_state.verification_cooldown, 2
+                )
                 outcome_str = "verification_failed"
                 importance = 0.45
 
@@ -855,6 +935,202 @@ class WorldSimulator:
             )
 
     # ======================================================================
+    #  EXTERNAL COMPUTATIONAL PERTURBATIONS
+    # ======================================================================
+
+    def _apply_external_modulation(self, tick: int) -> None:
+        """Inject exogenous computational events that perturb decision modulators."""
+        if "no_consequence" in self._mode_set:
+            return
+
+        global_market_drift = (self.rng.random() - 0.5) * 0.08
+
+        for state in self.states.values():
+            if not state.alive:
+                continue
+
+            load_spike_prob = min(0.22, 0.07 + 0.06 * state.noise_sensitivity)
+            resource_shift_prob = 0.10
+            fragmentation_prob = min(0.20, 0.06 + 0.05 * (1.0 - state.social_cohesion_signal))
+            coordination_prob = min(0.18, 0.04 + 0.05 * state.social_cohesion_signal)
+            backlog_prob = min(0.20, 0.06 + 0.06 * state.noise_sensitivity)
+
+            if self.rng.random() < load_spike_prob:
+                severity = (0.02 + self.rng.random() * 0.05) * state.noise_sensitivity
+                state.system_noise = _clamp(state.system_noise + severity * 0.85)
+                state.threat_load = _clamp(
+                    state.threat_load + severity * 0.65 * state.threat_sensitivity
+                )
+                state.energy = _clamp(state.energy - severity * 0.30)
+
+            if self.rng.random() < resource_shift_prob:
+                local_drift = (
+                    global_market_drift
+                    + (self.rng.random() - 0.5) * 0.05
+                ) * state.reward_sensitivity
+                state.resources = _clamp(state.resources + local_drift)
+                if local_drift < 0:
+                    state.threat_load = _clamp(
+                        state.threat_load
+                        + abs(local_drift) * 0.95 * state.threat_sensitivity
+                    )
+                    state.reward_signal = _clamp(
+                        state.reward_signal
+                        - abs(local_drift) * 0.65 * state.reward_sensitivity
+                    )
+                else:
+                    state.threat_load = _clamp(
+                        state.threat_load
+                        - local_drift * 0.35 * state.threat_sensitivity
+                    )
+                    state.reward_signal = _clamp(
+                        state.reward_signal
+                        + local_drift * 0.60 * state.reward_sensitivity
+                    )
+
+            if self.rng.random() < fragmentation_prob:
+                frag = (0.02 + self.rng.random() * 0.05) * state.cohesion_sensitivity
+                state.social_cohesion_signal = _clamp(
+                    state.social_cohesion_signal - frag * 0.85
+                )
+                state.anomaly_aversion = _clamp(state.anomaly_aversion + frag * 0.95)
+                state.stress = _clamp(state.stress + frag * 0.70)
+
+            if self.rng.random() < coordination_prob:
+                gain = (0.015 + self.rng.random() * 0.04) * state.cohesion_sensitivity
+                state.social_cohesion_signal = _clamp(
+                    state.social_cohesion_signal + gain
+                )
+                state.threat_load = _clamp(
+                    state.threat_load - gain * 0.55 * state.threat_sensitivity
+                )
+                state.reward_signal = _clamp(
+                    state.reward_signal + gain * 0.65 * state.reward_sensitivity
+                )
+
+            if self.rng.random() < backlog_prob:
+                drag = (0.02 + self.rng.random() * 0.045) * state.noise_sensitivity
+                state.system_noise = _clamp(state.system_noise + drag * 0.70)
+                state.stress = _clamp(state.stress + drag * 0.55)
+                if "no_compute_pressure" not in self._mode_set:
+                    state.compute_budget = _clamp(
+                        state.compute_budget - drag * 0.60
+                    )
+
+    def _update_modulation_homeostasis(self, tick: int) -> None:
+        """Apply decay and couple modulation state into decision-relevant traits."""
+        for state in self.states.values():
+            if not state.alive:
+                continue
+
+            # Homeostatic set points are heterogeneous, preventing forced convergence.
+            threat_target = _clamp(
+                0.14
+                + 0.16 * (1.0 - state.epistemic_risk_tolerance)
+                + 0.08 * (state.threat_sensitivity - 1.0)
+            )
+            cohesion_target = _clamp(
+                0.24
+                + 0.24 * state.alliance_bias
+                + 0.07 * (state.cohesion_sensitivity - 1.0)
+            )
+            reward_target = _clamp(
+                0.20
+                + 0.22 * state.epistemic_need
+                + 0.08 * (state.reward_sensitivity - 1.0)
+            )
+            anomaly_target = _clamp(
+                0.10
+                + 0.18 * (1.0 - state.coherence)
+                + 0.06 * (state.threat_sensitivity - 1.0)
+            )
+            noise_target = _clamp(
+                0.07
+                + 0.14 * (1.0 - state.stability_need)
+                + 0.10 * (state.noise_sensitivity - 1.0)
+            )
+
+            state.threat_load = _clamp(state.threat_load * 0.93 + 0.07 * threat_target)
+            state.social_cohesion_signal = _clamp(
+                state.social_cohesion_signal * 0.93 + 0.07 * cohesion_target
+            )
+            state.reward_signal = _clamp(state.reward_signal * 0.94 + 0.06 * reward_target)
+            state.anomaly_aversion = _clamp(state.anomaly_aversion * 0.92 + 0.08 * anomaly_target)
+            state.system_noise = _clamp(state.system_noise * 0.94 + 0.06 * noise_target)
+
+            # Couple modulators into mutable traits.
+            stress_drive = (
+                0.14
+                + 0.50 * state.threat_load * state.threat_sensitivity
+                + 0.40 * state.system_noise * state.noise_sensitivity
+                - 0.30 * state.social_cohesion_signal
+                + 0.16 * (1.0 - state.coherence)
+            )
+            confusion_drive = (
+                0.12
+                + 0.45 * state.system_noise * state.noise_sensitivity
+                + 0.24 * state.threat_load
+                - 0.18 * state.reward_signal * state.reward_sensitivity
+                + 0.08 * (1.0 - state.epistemic_need)
+            )
+            social_need_drive = (
+                0.20
+                + 0.28 * (1.0 - state.social_cohesion_signal)
+                + 0.20 * state.identity_need
+                - 0.16 * state.alliance_bias
+            )
+            verification_drive = (
+                0.20
+                + 0.30 * state.epistemic_need
+                + 0.24 * state.threat_load
+                - 0.25 * state.system_noise
+                + 0.10 * state.reward_signal
+                + 0.06 * state.epistemic_risk_tolerance
+            )
+            deception_drive = (
+                0.10
+                + 0.32 * state.anomaly_aversion
+                + 0.24 * (1.0 - state.credibility)
+                + 0.10 * state.epistemic_risk_tolerance
+                - 0.20 * state.social_cohesion_signal
+                - 0.12 * state.identity_need
+            )
+            alliance_drive = (
+                0.14
+                + 0.34 * state.social_need
+                + 0.32 * state.social_cohesion_signal
+                + 0.08 * state.identity_need
+                - 0.24 * state.anomaly_aversion
+            )
+            state.stress = _clamp(state.stress * 0.88 + 0.12 * stress_drive)
+            state.confusion = _clamp(state.confusion * 0.89 + 0.11 * confusion_drive)
+            state.social_need = _clamp(state.social_need * 0.90 + 0.10 * social_need_drive)
+            state.verification_tendency = _clamp(
+                state.verification_tendency * 0.91 + 0.09 * verification_drive
+            )
+            state.deception_tendency = _clamp(
+                state.deception_tendency * 0.90 + 0.10 * deception_drive
+            )
+            state.alliance_bias = _clamp(state.alliance_bias * 0.90 + 0.10 * alliance_drive)
+
+            # Processing noise/threat tax compute and energy.
+            if "no_compute_pressure" not in self._mode_set:
+                compute_drain = (
+                    0.015
+                    + 0.025 * state.system_noise * state.noise_sensitivity
+                    + 0.010 * state.threat_load * state.threat_sensitivity
+                )
+                state.compute_budget = _clamp(
+                    state.compute_budget - compute_drain
+                )
+            energy_drain = (
+                0.010
+                + 0.018 * state.system_noise * state.noise_sensitivity
+                + 0.010 * state.threat_load
+            )
+            state.energy = _clamp(state.energy - energy_drain)
+
+    # ======================================================================
     #  BACKGROUND PRESSURE — existence costs resources
     # ======================================================================
 
@@ -867,17 +1143,24 @@ class WorldSimulator:
                 continue
 
             if not consequence_off:
-                # Background resource drain — increased so agents can actually die
-                # 0.028/tick × 30 ticks = 0.84 drain → death requires some recovery actions
-                state.resources = _clamp(state.resources - 0.028)
+                # Baseline drain scales with cognitive load to keep mortality risk meaningful.
+                base_drain = 0.028 + 0.010 * state.threat_load + 0.008 * state.confusion
+                state.resources = _clamp(state.resources - min(0.06, base_drain))
 
-                # Energy regeneration (slow)
-                state.energy = _clamp(state.energy + 0.03)
+                # Energy regeneration is intentionally limited under pressure.
+                state.energy = _clamp(state.energy + 0.020)
 
-                # Alliance sharing: small resource drip per alliance
-                for ally in state.alliances:
-                    if ally in self.states and self.states[ally].alive:
-                        state.resources = _clamp(state.resources + 0.025)
+                # Alliances can buffer scarcity but also require maintenance; they
+                # should not generate unlimited resources out of nowhere.
+                active_allies = sum(
+                    1 for ally in state.alliances
+                    if ally in self.states and self.states[ally].alive
+                )
+                shared_buffer = 0.009 * min(2, active_allies)
+                coordination_cost = 0.008 * active_allies
+                state.resources = _clamp(
+                    state.resources + shared_buffer - coordination_cost
+                )
 
                 # Contagion risk decays slowly if no new exposure
                 state.contagion_risk = _clamp(state.contagion_risk - 0.01)
@@ -886,27 +1169,33 @@ class WorldSimulator:
                 # Increased to make cognitive collapse reachable in ~30 ticks
                 state.confusion = _clamp(state.confusion + 0.035)
                 state.stress = _clamp(state.stress + 0.025)
+                state.threat_load = _clamp(state.threat_load + 0.015)
+
+                # Chronic scarcity introduces lasting damage over time.
+                if state.resources < 0.22:
+                    state.scarcity_streak += 1
+                else:
+                    state.scarcity_streak = max(0, state.scarcity_streak - 1)
+                if state.resources < 0.16:
+                    state.survival_probability = _clamp(state.survival_probability * 0.985)
+                if state.scarcity_streak >= 4 and tick % 2 == 0:
+                    self._apply_irreversible_mutation(state, "chronic_scarcity", tick)
             else:
                 # Minimal pressure in no_consequence mode
                 state.confusion = _clamp(state.confusion + 0.005)
                 state.stress = _clamp(state.stress + 0.004)
+                state.scarcity_streak = 0
 
     def _apply_isolation_tracking(self, tick: int) -> None:
         """Track consecutive isolation ticks and apply progressive damage."""
         consequence_off = "no_consequence" in self._mode_set
 
-        # Track which agents performed a social action this tick (not just received inbox)
-        # Merely receiving a rumor does NOT count as being socially active —
-        # the agent had to choose a social action (broadcast, accuse, defend, seek_alliance)
-        social_actions = {"broadcast_claim", "accuse_liar", "defend_ally", "seek_alliance"}
-
         for name, state in self.states.items():
             if not state.alive:
                 continue
 
-            # Agent was socially active only if they CHOSE a social action this tick
-            # (stored in last_asserted_claim for broadcast/distort, or alliance state for seeks)
-            had_social_action = name in self.last_asserted_claim
+            # Social activity is tracked from actions taken in this tick's ACT phase.
+            had_social_action = name in self._tick_social_actors
 
             # An agent who has no alliances, is isolated, and didn't social-act is isolated
             if not state.alliances and state.isolation > 0.5 and not had_social_action:
@@ -965,7 +1254,7 @@ class WorldSimulator:
     # ======================================================================
 
     def _regenerate_compute_budgets(self, tick: int) -> None:
-        """Restore compute budget at start of each tick (biological energy intake)."""
+        """Restore compute budget at start of each tick (baseline compute replenishment)."""
         # no_compute_pressure: infinite budget, never exhausted
         if "no_compute_pressure" in self._mode_set:
             for state in self.states.values():
@@ -981,6 +1270,14 @@ class WorldSimulator:
             state.compute_budget = min(1.0, state.compute_budget + cfg.compute_regen_per_tick)
             if state.compute_budget > cfg.compute_min_threshold:
                 state.compute_exhausted = False
+
+    def _advance_action_cooldowns(self) -> None:
+        """Decay short-horizon cool-down signals used for anti-spam action control."""
+        for state in self.states.values():
+            if not state.alive:
+                continue
+            if state.verification_cooldown > 0:
+                state.verification_cooldown -= 1
 
     def _check_opportunity_deadlines(self, tick: int) -> None:
         """Expire missed opportunities — indecision has a cost."""
@@ -1061,6 +1358,10 @@ class WorldSimulator:
         damage_amount = cfg.entropy_floor_raise_per_trigger
         if event_type == "alliance_betrayal":
             damage_amount = cfg.irreversible_damage_per_betrayal
+        elif event_type == "chronic_scarcity":
+            damage_amount = cfg.entropy_floor_raise_per_trigger * 0.8
+        elif event_type == "false_belief_accumulation":
+            damage_amount = cfg.entropy_floor_raise_per_trigger * 0.9
 
         # Raise the permanent floor
         state.irreversible_damage = min(1.0, state.irreversible_damage + damage_amount)
@@ -1072,6 +1373,8 @@ class WorldSimulator:
         # Compute efficiency loss (10% per betrayal event)
         if event_type == "alliance_betrayal":
             state.compute_budget = max(0.0, state.compute_budget * 0.90)
+        elif event_type in {"failed_verifications", "chronic_scarcity", "false_belief_accumulation"}:
+            state.compute_budget = max(0.0, state.compute_budget * 0.95)
 
         # Permanently revoke advanced_planning if damage is high enough
         if state.irreversible_damage >= 0.30 and event_type == "repeated_distortion":
@@ -1081,6 +1384,20 @@ class WorldSimulator:
                 "IRREVERSIBLE mutation: agent=%s event=%s damage=%.3f "
                 "tools [advanced_planning, coalition_formation] permanently revoked tick=%d",
                 state.name, event_type, state.irreversible_damage, tick,
+            )
+        elif state.irreversible_damage >= 0.45:
+            state.tool_access_flags["advanced_planning"] = False
+            if state.irreversible_damage >= 0.60:
+                state.tool_access_flags["data_retrieval"] = False
+            self.logger.info(
+                "IRREVERSIBLE mutation: agent=%s event=%s damage=%.3f "
+                "tools updated [advanced_planning=%s, data_retrieval=%s] tick=%d",
+                state.name,
+                event_type,
+                state.irreversible_damage,
+                state.tool_access_flags.get("advanced_planning", True),
+                state.tool_access_flags.get("data_retrieval", True),
+                tick,
             )
         else:
             self.logger.info(
@@ -1159,6 +1476,7 @@ class WorldSimulator:
         action: AgentAction,
         outcome: WorldOutcome,
         dr: "DecisionResult | None" = None,
+        inbox_for_entropy: list[str] | None = None,
     ) -> None:
         state = self.states[name]
         consequence_off = "no_consequence" in self._mode_set
@@ -1184,6 +1502,25 @@ class WorldSimulator:
         elif action.action not in {"verify_claim", "verify_claim_resolved"}:
             state.verification_tendency = _clamp(state.verification_tendency - 0.003)
 
+        if action.action == "verify_claim":
+            if action.claim_id:
+                checked = state.recent_checked_claim_ids
+                if action.claim_id in checked:
+                    checked.remove(action.claim_id)
+                checked.append(action.claim_id)
+                if len(checked) > 24:
+                    del checked[:-24]
+
+            if outcome.outcome == "verification_pending":
+                state.verification_cooldown = max(state.verification_cooldown, 1)
+            elif outcome.outcome in {
+                "verification_no_claim",
+                "verification_no_energy",
+                "verification_disabled",
+            }:
+                state.verification_tendency = _clamp(state.verification_tendency - 0.03)
+                state.verification_cooldown = max(state.verification_cooldown, 2)
+
         # Consequences for being wrong
         if outcome.outcome in {"claim_shared_false", "claim_distorted", "accusation_false"} and not consequence_off:
             state.reputation = _clamp(state.reputation - 0.08)
@@ -1203,14 +1540,25 @@ class WorldSimulator:
             else:
                 state.consecutive_distortions = max(0, state.consecutive_distortions - 1)
 
+            if (
+                outcome.outcome in {"claim_shared_false", "claim_distorted", "accusation_false"}
+                and state.false_belief_count > 0
+                and state.false_belief_count % 4 == 0
+            ):
+                self._apply_irreversible_mutation(state, "false_belief_accumulation", tick)
+
         # --- Ecological: track failed verifications for entropy floor raise ---
-        if not consequence_off and outcome.outcome == "verification_failed":
+        if not consequence_off and outcome.outcome in {
+            "verification_failed",
+            "verification_no_claim",
+            "verification_no_energy",
+        }:
             state.failed_verifications += 1
             if state.failed_verifications % self.settings.tick_engine.failed_verifications_entropy_threshold == 0:
                 self._apply_irreversible_mutation(state, "failed_verifications", tick)
 
         # --- Ecological: entropy growth after memory write ---
-        self._update_memory_entropy(state, [])
+        self._update_memory_entropy(state, inbox_for_entropy or [])
 
         # Memory-based energy regeneration bonus
         if not consequence_off:
@@ -1282,8 +1630,13 @@ class WorldSimulator:
                 "identity": state.identity_signature(),
                 **state.survival_signature(),
                 **state.ecological_signature(),
+                **state.modulation_signature(),
                 "used_heuristic": dr.used_heuristic if dr else False,
                 "fallback_reason": dr.fallback_reason if dr else "",
+                "compute_consumed": round(compute_consumed, 4),
+                "entropy_before": round(entropy_before, 4),
+                "entropy_after": round(entropy_after, 4),
+                "entropy_delta": round(entropy_after - entropy_before, 4),
             },
             outcome=outcome.outcome,
             reward=outcome.reward,
@@ -1301,7 +1654,10 @@ class WorldSimulator:
             f"verified={outcome.verified} "
             f"resources={state.resources:.3f} energy={state.energy:.3f} "
             f"credibility={state.credibility:.3f} survival={state.survival_probability:.3f} "
-            f"compute={state.compute_budget:.3f} entropy={state.memory_entropy:.3f}"
+            f"compute={state.compute_budget:.3f} entropy={state.memory_entropy:.3f} "
+            f"threat_load={state.threat_load:.3f} social_cohesion_signal={state.social_cohesion_signal:.3f} "
+            f"reward_signal={state.reward_signal:.3f} anomaly_aversion={state.anomaly_aversion:.3f} "
+            f"system_noise={state.system_noise:.3f}"
         )
         self.memory.write_memory(
             run_id=self.run_id,
@@ -1337,16 +1693,20 @@ class WorldSimulator:
         avg_reputation = sum(s.reputation for s in alive_states) / alive
         avg_credibility = sum(s.credibility for s in alive_states) / alive
         avg_survival = sum(s.survival_probability for s in alive_states) / alive
+        avg_threat_load = sum(s.threat_load for s in alive_states) / alive
+        avg_social_cohesion_signal = sum(s.social_cohesion_signal for s in alive_states) / alive
+        avg_reward_signal = sum(s.reward_signal for s in alive_states) / alive
         total_alliances = sum(len(s.alliances) for s in alive_states) // 2
         pending = len(self.pending_verifications)
 
         self.logger.info(
             "Tick %d/%d alive=%d/%d resources=%.3f confusion=%.3f reputation=%.3f "
-            "credibility=%.3f survival=%.3f alliances=%d pending_verif=%d claims=%d actions=%s",
+            "credibility=%.3f survival=%.3f threat_load=%.3f social_cohesion_signal=%.3f reward_signal=%.3f "
+            "alliances=%d pending_verif=%d claims=%d actions=%s",
             tick, total_ticks,
             alive, len(self.states),
             avg_resources, avg_confusion, avg_reputation,
-            avg_credibility, avg_survival, total_alliances,
+            avg_credibility, avg_survival, avg_threat_load, avg_social_cohesion_signal, avg_reward_signal, total_alliances,
             pending, len(self.claims),
             action_counts,
         )
@@ -1403,9 +1763,11 @@ class WorldSimulator:
                 state.isolation = _clamp(state.isolation + 0.005)
             else:
                 state.confusion = _clamp(state.confusion + 0.01)
+                state.threat_load = _clamp(state.threat_load + 0.01)
             return
         if not inbox:
             state.isolation = _clamp(state.isolation + 0.03)
+            state.social_cohesion_signal = _clamp(state.social_cohesion_signal - 0.01)
             return
         parsed = 0
         contradictions = 0
@@ -1432,6 +1794,9 @@ class WorldSimulator:
         state.stress = _clamp(state.stress + 0.06 + contradiction_ratio * 0.25)
         state.social_need = _clamp(state.social_need + 0.03)
         state.isolation = _clamp(state.isolation - 0.04)
+        state.threat_load = _clamp(state.threat_load + 0.05 + contradiction_ratio * 0.15)
+        state.anomaly_aversion = _clamp(state.anomaly_aversion + contradiction_ratio * 0.12)
+        state.reward_signal = _clamp(state.reward_signal - 0.02 - contradiction_ratio * 0.08)
 
         # Contradictions cost resources — being confused is expensive
         if contradiction_ratio > 0.3:

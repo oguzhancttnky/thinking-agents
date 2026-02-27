@@ -47,6 +47,7 @@ class DecisionResult:
     compute_consumed: float = 0.0
     entropy_before: float = 0.0
     entropy_after: float = 0.0
+    inbox_snapshot: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +202,7 @@ class TickEngine:
                     compute_consumed=0.0,
                     entropy_before=state.memory_entropy,
                     entropy_after=state.memory_entropy,
+                    inbox_snapshot=list(inbox),
                 ))
 
         for task in done:
@@ -228,26 +230,6 @@ class TickEngine:
         entropy_before = state.memory_entropy
         compute_consumed = 0.0
 
-        # Gate: if compute_budget exhausted, use heuristic immediately
-        # (unless no_compute_pressure is active — infinite budget mode)
-        if "no_compute_pressure" not in self.mode_set:
-            if state.compute_exhausted or state.compute_budget <= self.cfg.compute_min_threshold:
-                state.compute_exhausted = True
-                action = cog._heuristic_policy(inbox, peers)
-                logger.debug(
-                    "compute_exhausted agent=%s tick=%d budget=%.3f — heuristic fallback",
-                    name, tick, state.compute_budget,
-                )
-                return DecisionResult(
-                    agent_name=name,
-                    action=action,
-                    used_heuristic=True,
-                    fallback_reason="compute_exhausted",
-                    compute_consumed=0.0,
-                    entropy_before=entropy_before,
-                    entropy_after=state.memory_entropy,
-                )
-
         # Gate: if tool access for data_retrieval is revoked, skip memory retrieval
         can_retrieve = state.tool_access_flags.get("data_retrieval", True)
 
@@ -265,7 +247,51 @@ class TickEngine:
                 compute_consumed=0.0,
                 entropy_before=entropy_before,
                 entropy_after=state.memory_entropy,
+                inbox_snapshot=list(inbox),
             )
+
+        # Compute pressure gate for LLM path.
+        if "no_compute_pressure" not in self.mode_set:
+            if state.compute_exhausted or state.compute_budget <= self.cfg.compute_min_threshold:
+                state.compute_exhausted = True
+                action = cog._heuristic_policy(inbox, peers)
+                logger.info(
+                    "PLAN agent=%-12s tick=%d  HEURISTIC  reason=compute_exhausted budget=%.3f",
+                    name, tick, state.compute_budget,
+                )
+                return DecisionResult(
+                    agent_name=name,
+                    action=action,
+                    used_heuristic=True,
+                    fallback_reason="compute_exhausted",
+                    compute_consumed=0.0,
+                    entropy_before=entropy_before,
+                    entropy_after=state.memory_entropy,
+                    inbox_snapshot=list(inbox),
+                )
+            # If budget is tight, skip retrieval first; retrieval should not starve
+            # the actual model call.
+            if can_retrieve and state.compute_budget < (
+                self.cfg.compute_per_llm_call + self.cfg.compute_per_retrieval
+            ):
+                can_retrieve = False
+            if state.compute_budget < self.cfg.compute_per_llm_call:
+                state.compute_exhausted = True
+                action = cog._heuristic_policy(inbox, peers)
+                logger.info(
+                    "PLAN agent=%-12s tick=%d  HEURISTIC  reason=compute_reserve_low budget=%.3f",
+                    name, tick, state.compute_budget,
+                )
+                return DecisionResult(
+                    agent_name=name,
+                    action=action,
+                    used_heuristic=True,
+                    fallback_reason="compute_reserve_low",
+                    compute_consumed=0.0,
+                    entropy_before=entropy_before,
+                    entropy_after=state.memory_entropy,
+                    inbox_snapshot=list(inbox),
+                )
 
         # Memory retrieval (costs compute)
         recalled = []
@@ -285,6 +311,27 @@ class TickEngine:
                                 name, tick, mem_ms, len(recalled))
             except Exception as exc:
                 logger.warning("Memory retrieval failed agent=%s: %s", name, exc)
+
+        if (
+            "no_compute_pressure" not in self.mode_set
+            and state.compute_budget < self.cfg.compute_per_llm_call
+        ):
+            state.compute_exhausted = True
+            action = cog._heuristic_policy(inbox, peers)
+            logger.info(
+                "PLAN agent=%-12s tick=%d  HEURISTIC  reason=compute_reserve_low budget=%.3f",
+                name, tick, state.compute_budget,
+            )
+            return DecisionResult(
+                agent_name=name,
+                action=action,
+                used_heuristic=True,
+                fallback_reason="compute_reserve_low",
+                compute_consumed=compute_consumed,
+                entropy_before=entropy_before,
+                entropy_after=state.memory_entropy,
+                inbox_snapshot=list(inbox),
+            )
 
         # Build prompt
         prompt = cog._build_prompt(inbox, peers, recalled)
@@ -346,6 +393,7 @@ class TickEngine:
             compute_consumed=compute_consumed,
             entropy_before=entropy_before,
             entropy_after=state.memory_entropy,
+            inbox_snapshot=list(inbox),
         )
 
     def _apply_entropy_distortion(

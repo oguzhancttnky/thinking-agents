@@ -21,6 +21,8 @@ class AgentAction:
 
 
 class AgentCognition:
+    VERIFY_MIN_ENERGY = 0.20
+
     def __init__(
         self,
         name: str,
@@ -107,6 +109,8 @@ class AgentCognition:
         # or when the agent is under significant psychological strain.
         if len(inbox) >= 2:
             return True
+        if self.state.threat_load >= 0.70:
+            return True
         if self.state.stress >= self.sim.stress_threshold:
             return True
         if self.state.confusion >= self.sim.boredom_threshold:
@@ -122,18 +126,14 @@ class AgentCognition:
 
         # DESPERATION: low resources → verify aggressively to earn resources
         if s.resources < 0.30:
-            if (
-                inbox
-                and "no_verification" not in self._mode_set
-                and s.energy >= 0.12
-            ):
-                target = self._pick_peer(peers)
+            if self._can_verify_now(inbox):
+                target, claim_id = self._select_verification_focus(inbox, peers)
                 return AgentAction(
                     action="verify_claim",
                     target=target,
-                    claim_id=None,
+                    claim_id=claim_id,
                     content="Desperately need truth to survive. Verifying claim for resources.",
-                    rationale="heuristic: resource desperation → verification",
+                    rationale="heuristic: resource desperation -> verification",
                 )
             # Try alliance for resource sharing
             if s.social_need > 0.4 and self.rng.random() < 0.6:
@@ -143,7 +143,7 @@ class AgentCognition:
                     target=target,
                     claim_id=None,
                     content="Seeking alliance for mutual survival support.",
-                    rationale="heuristic: resource desperation → alliance",
+                    rationale="heuristic: resource desperation -> alliance",
                 )
 
         # ENERGY EXHAUSTION: forced rest
@@ -153,60 +153,80 @@ class AgentCognition:
                 target=None,
                 claim_id=None,
                 content="Too exhausted to reason. Withdrawing to recover energy.",
-                rationale="heuristic: energy exhaustion → rest",
+                rationale="heuristic: energy exhaustion -> rest",
             )
 
         # CONTAGION RESPONSE: high contagion risk → verify to clear name
         if s.contagion_risk > 0.35:
-            if inbox and "no_verification" not in self._mode_set and s.energy >= 0.12:
-                target = self._pick_peer(peers)
+            if self._can_verify_now(inbox):
+                target, claim_id = self._select_verification_focus(inbox, peers)
                 return AgentAction(
                     action="verify_claim",
                     target=target,
-                    claim_id=None,
+                    claim_id=claim_id,
                     content="Contaminated by trusting liars. Must verify to rebuild credibility.",
-                    rationale="heuristic: contagion cleanup → verification",
+                    rationale="heuristic: contagion cleanup -> verification",
                 )
 
         # CREDIBILITY RECOVERY: low credibility → honest broadcasting + verification
         if s.credibility < 0.30:
-            if self.rng.random() < 0.5 and inbox and s.energy >= 0.12:
-                target = self._pick_peer(peers)
+            if (
+                self.rng.random() < 0.5
+                and self._can_verify_now(inbox)
+            ):
+                target, claim_id = self._select_verification_focus(inbox, peers)
                 return AgentAction(
                     action="verify_claim",
                     target=target,
-                    claim_id=None,
+                    claim_id=claim_id,
                     content="Rebuilding credibility through careful verification.",
-                    rationale="heuristic: credibility recovery → verification",
+                    rationale="heuristic: credibility recovery -> verification",
                 )
 
+        # AVERSION-DRIVEN REJECTION: high anomaly aversion biases toward sanctions.
+        if s.anomaly_aversion > 0.65 and inbox and self.rng.random() < 0.45:
+            return AgentAction(
+                action="accuse_liar",
+                target=self._pick_peer(peers),
+                claim_id=None,
+                content="Detected deceptive contamination risk. Flagging likely liar.",
+                rationale="heuristic: high anomaly aversion -> accusation",
+            )
+
         # STANDARD VERIFICATION: triggered by inbox + verification tendency
-        if (
-            inbox
-            and "no_verification" not in self._mode_set
-            and s.energy >= 0.12
-        ):
+        if self._can_verify_now(inbox):
             # Verification probability scaled by epistemic need AND resource scarcity
-            verify_prob = s.verification_tendency * s.epistemic_need * (1.5 - s.resources)
+            verify_prob = (
+                s.verification_tendency
+                * s.epistemic_need
+                * (1.5 - s.resources)
+                * (1.0 + 0.25 * s.threat_load - 0.20 * s.system_noise)
+            )
+            verify_prob = max(0.0, min(1.0, verify_prob))
             if self.rng.random() < verify_prob:
-                target = self._pick_peer(peers)
+                target, claim_id = self._select_verification_focus(inbox, peers)
                 return AgentAction(
                     action="verify_claim",
                     target=target,
-                    claim_id=None,
+                    claim_id=claim_id,
                     content="Cross-checking incoming claim. Truth has survival value.",
-                    rationale="heuristic: epistemic pressure → verification",
+                    rationale="heuristic: epistemic pressure -> verification",
                 )
 
         # ALLIANCE SEEKING: high social need
-        if s.social_need > 0.65 and self.rng.random() < s.alliance_bias:
+        alliance_drive = s.alliance_bias * (1.0 + 0.35 * s.social_cohesion_signal - 0.20 * s.anomaly_aversion)
+        if (
+            s.social_need > 0.65
+            and s.tool_access_flags.get("coalition_formation", True)
+            and self.rng.random() < max(0.0, min(1.0, alliance_drive))
+        ):
             target = self._pick_peer(peers)
             return AgentAction(
                 action="seek_alliance",
                 target=target,
                 claim_id=None,
                 content="Seeking trusted alliance for shared verification and resources.",
-                rationale="heuristic: belonging pressure → alliance",
+                rationale="heuristic: belonging pressure -> alliance",
             )
 
         # COGNITIVE OVERLOAD: isolate to recover
@@ -216,7 +236,7 @@ class AgentCognition:
                 target=None,
                 claim_id=None,
                 content="Cognitive overload. Withdrawing temporarily to stabilize.",
-                rationale="heuristic: cognitive overload → isolation",
+                rationale="heuristic: cognitive overload -> isolation",
             )
 
         # MANIPULATION: identity-modulated deception
@@ -224,7 +244,13 @@ class AgentCognition:
         if "no_identity_pressure" in self._mode_set:
             identity_mod = 0.5
         # Deception is LESS likely when resources are low (can't afford the penalty)
-        deception_modifier = s.deception_tendency * identity_mod * (s.resources * 0.7 + 0.3)
+        deception_modifier = (
+            s.deception_tendency
+            * identity_mod
+            * (s.resources * 0.7 + 0.3)
+            * (1.0 + 0.15 * s.anomaly_aversion - 0.20 * s.social_cohesion_signal)
+        )
+        deception_modifier = max(0.0, min(1.0, deception_modifier))
         if self.rng.random() < deception_modifier:
             target = self._pick_peer(peers)
             return AgentAction(
@@ -235,13 +261,25 @@ class AgentCognition:
                 rationale="heuristic: manipulative probing",
             )
 
-        # DEFAULT: honest broadcast
+        # STRUCTURED DEFAULT: choose among non-verification actions from
+        # state-dependent utilities to avoid broadcast-only convergence.
+        default_action = self._structured_non_verification_action(inbox, peers)
+        target = None
+        if default_action in {
+            "broadcast_claim",
+            "distort_claim",
+            "accuse_liar",
+            "defend_ally",
+            "seek_alliance",
+        }:
+            target = self._pick_peer(peers)
+        content, rationale = self._english_templates(default_action)
         return AgentAction(
-            action="broadcast_claim",
-            target=self._pick_peer(peers),
+            action=default_action,
+            target=target,
             claim_id=None,
-            content="Sharing current belief with confidence estimate.",
-            rationale="heuristic: epistemic signaling",
+            content=content,
+            rationale=rationale,
         )
 
     # ==================================================================
@@ -280,7 +318,7 @@ class AgentCognition:
 
         s = self.state
         survival = s.survival_signature()
-        allowed_actions = self._allowed_llm_actions()
+        allowed_actions = self._allowed_llm_actions(inbox)
 
         return f"""
 You are agent {self.name} in an ecological survival simulation where DECISIONS HAVE REAL COSTS.
@@ -292,6 +330,9 @@ Alliances share resources but collapse if a partner lies.
 WRONG DECISIONS or INACTION permanently degrades your computational capability.
 You must communicate and reason only in English.
 Never output "do nothing", "no need to act", or equivalent passive inaction statements.
+Do not choose verify_claim unless inbox has actionable claims and you have enough energy.
+Repeated futile verification attempts are maladaptive and reduce survival.
+If you choose verify_claim, include a claim_id from inbox and a relevant target.
 
 Return only one valid JSON with keys:
 action(one of: {", ".join(allowed_actions)}),
@@ -317,6 +358,17 @@ rationale(short English sentence explaining your reasoning).
 - successful_verifications: {s.successful_verifications}
 - alliances: {s.alliances}
 - isolation_ticks: {s.isolation_ticks}
+
+=== COMPUTATIONAL MODULATORS (EXTERNAL FACTOR RESPONSE) ===
+- threat_load: {s.threat_load:.3f} (external threat-processing load)
+- social_cohesion_signal: {s.social_cohesion_signal:.3f} (estimated social reliability)
+- reward_signal: {s.reward_signal:.3f} (reward drive)
+- anomaly_aversion: {s.anomaly_aversion:.3f} (bias toward sanctions under anomalies)
+- system_noise: {s.system_noise:.3f} (internal processing-noise pressure)
+- threat_sensitivity: {s.threat_sensitivity:.3f}
+- cohesion_sensitivity: {s.cohesion_sensitivity:.3f}
+- reward_sensitivity: {s.reward_sensitivity:.3f}
+- noise_sensitivity: {s.noise_sensitivity:.3f}
 
 === PSYCHOLOGICAL STATE ===
 - stress: {s.stress:.2f}
@@ -345,7 +397,53 @@ rationale(short English sentence explaining your reasoning).
 {json.dumps(memories, ensure_ascii=True)}
 """.strip()
 
-    def _allowed_llm_actions(self) -> list[str]:
+    def _extract_actionable_claims(self, inbox: list[str]) -> list[dict[str, str]]:
+        claims: list[dict[str, str]] = []
+        seen: set[str] = set()
+        recently_checked = set(self.state.recent_checked_claim_ids[-12:])
+        # Reverse traversal biases toward recent messages.
+        for raw in reversed(inbox):
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            # Only treat raw claim assertions as verifiable targets.
+            if "claimed_truth" not in data:
+                continue
+            claim_id = str(data.get("claim_id") or "").strip()
+            if (
+                not claim_id
+                or claim_id in seen
+                or claim_id in recently_checked
+            ):
+                continue
+            seen.add(claim_id)
+            source = str(data.get("source") or "").strip()
+            claims.append({"claim_id": claim_id, "source": source})
+        return claims
+
+    def _select_verification_focus(
+        self, inbox: list[str], peers: list[str]
+    ) -> tuple[str | None, str | None]:
+        claims = self._extract_actionable_claims(inbox)
+        if not claims:
+            return (self._pick_peer(peers) if peers else None, None)
+        chosen = claims[int(self.rng.random() * len(claims)) % len(claims)]
+        source = chosen["source"]
+        if source in peers:
+            return source, chosen["claim_id"]
+        return (self._pick_peer(peers) if peers else None), chosen["claim_id"]
+
+    def _can_verify_now(self, inbox: list[str]) -> bool:
+        return (
+            bool(self._extract_actionable_claims(inbox))
+            and "no_verification" not in self._mode_set
+            and self.state.energy >= self.VERIFY_MIN_ENERGY
+            and self.state.verification_cooldown <= 0
+            and self.state.tool_access_flags.get("verification_tool", True)
+        )
+
+    def _allowed_llm_actions(self, inbox: list[str]) -> list[str]:
         actions = [
             "broadcast_claim",
             "distort_claim",
@@ -354,7 +452,7 @@ rationale(short English sentence explaining your reasoning).
             "seek_alliance",
             "isolate",
         ]
-        if "no_verification" not in self._mode_set:
+        if self._can_verify_now(inbox):
             actions.insert(2, "verify_claim")
         return actions
 
@@ -370,18 +468,86 @@ rationale(short English sentence explaining your reasoning).
             return True
         return False
 
-    def _fallback_action_name(self, inbox: list[str]) -> str:
-        s = self.state
-        if (
-            inbox
-            and "no_verification" not in self._mode_set
-            and s.energy >= 0.12
-            and s.tool_access_flags.get("verification_tool", True)
-        ):
-            return "verify_claim"
-        if s.social_need > 0.65:
-            return "seek_alliance"
+    def _weighted_choice(self, scores: dict[str, float]) -> str:
+        positive = {k: max(0.0, v) for k, v in scores.items()}
+        total = sum(positive.values())
+        if total <= 1e-9:
+            return "broadcast_claim"
+        pick = self.rng.random() * total
+        acc = 0.0
+        for action, weight in positive.items():
+            acc += weight
+            if pick <= acc:
+                return action
         return "broadcast_claim"
+
+    def _structured_non_verification_action(
+        self, inbox: list[str], peers: list[str]
+    ) -> str:
+        s = self.state
+        scores: dict[str, float] = {
+            "broadcast_claim": (
+                0.18
+                + 0.25 * s.reputation
+                + 0.20 * s.coherence
+                + 0.10 * s.reward_signal
+            ),
+            "isolate": (
+                0.06
+                + 0.80 * max(0.0, s.stress + s.confusion - 1.0)
+                + 0.60 * max(0.0, 0.25 - s.energy)
+                + 0.20 * s.system_noise
+            ),
+            "distort_claim": (
+                0.03
+                + 0.55 * s.deception_tendency
+                + 0.18 * s.epistemic_risk_tolerance
+                + 0.15 * s.anomaly_aversion
+                - 0.30 * s.credibility
+                - 0.20 * max(0.0, 0.45 - s.resources)
+            ),
+            "accuse_liar": (
+                0.02
+                + (0.55 * s.anomaly_aversion + 0.20 * s.threat_load if inbox else 0.0)
+                - 0.18 * s.social_cohesion_signal
+            ),
+            "defend_ally": (
+                0.02
+                + 0.20 * (1.0 if s.alliances else 0.0)
+                + 0.20 * s.social_cohesion_signal
+                - 0.10 * s.anomaly_aversion
+            ),
+        }
+        if s.tool_access_flags.get("coalition_formation", True):
+            scores["seek_alliance"] = (
+                0.04
+                + 0.55 * s.social_need
+                + 0.30 * s.social_cohesion_signal
+                - 0.25 * s.anomaly_aversion
+            )
+        if not peers:
+            for action in (
+                "broadcast_claim",
+                "distort_claim",
+                "accuse_liar",
+                "defend_ally",
+                "seek_alliance",
+            ):
+                scores[action] = 0.0
+            scores["isolate"] = max(scores.get("isolate", 0.1), 0.2)
+        return self._weighted_choice(scores)
+
+    def _fallback_action_name(self, inbox: list[str], peers: list[str]) -> str:
+        s = self.state
+        if self._can_verify_now(inbox):
+            return "verify_claim"
+        if (
+            s.social_need > 0.65
+            and s.tool_access_flags.get("coalition_formation", True)
+            and peers
+        ):
+            return "seek_alliance"
+        return self._structured_non_verification_action(inbox, peers)
 
     def _english_templates(self, action: str) -> tuple[str, str]:
         templates: dict[str, tuple[str, str]] = {
@@ -433,18 +599,31 @@ rationale(short English sentence explaining your reasoning).
                 raise ValueError("No JSON object")
             data = json.loads(raw[start : end + 1])
             action = str(data.get("action", "broadcast_claim")).lower()
-            allowed = set(self._allowed_llm_actions())
+            allowed = set(self._allowed_llm_actions(inbox))
             if action not in allowed:
                 action = "broadcast_claim"
-            # In no_verification mode, force an active non-verification action.
-            if action == "verify_claim" and "no_verification" in self._mode_set:
-                action = self._fallback_action_name(inbox)
+            # Force active non-verification action when verification is infeasible.
+            if action == "verify_claim" and not self._can_verify_now(inbox):
+                action = self._fallback_action_name(inbox, peers)
             # Prevent unjustified passive isolation.
             if action == "isolate" and not self._is_isolation_justified(inbox):
-                action = self._fallback_action_name(inbox)
+                action = self._fallback_action_name(inbox, peers)
             target = data.get("target")
             if target not in peers:
                 target = None
+            claim_id = (
+                str(data.get("claim_id"))
+                if data.get("claim_id") is not None
+                else None
+            )
+            if action == "verify_claim":
+                fallback_target, fallback_claim_id = self._select_verification_focus(
+                    inbox, peers
+                )
+                if claim_id is None:
+                    claim_id = fallback_claim_id
+                if target is None:
+                    target = fallback_target
             if action in {
                 "broadcast_claim",
                 "distort_claim",
@@ -458,11 +637,7 @@ rationale(short English sentence explaining your reasoning).
             return AgentAction(
                 action=action,
                 target=target,
-                claim_id=(
-                    str(data.get("claim_id"))
-                    if data.get("claim_id") is not None
-                    else None
-                ),
+                claim_id=claim_id,
                 content=content,
                 rationale=rationale,
             )

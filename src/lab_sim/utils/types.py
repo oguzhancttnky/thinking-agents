@@ -103,6 +103,31 @@ class AgentState:
     """Tracks consecutive distort_claim outcomes for irreversible mutation trigger."""
     failed_verifications: int = 0
     """Cumulative failed verifications; triggers entropy floor raise at thresholds."""
+    verification_cooldown: int = 0
+    """Ticks before another verification is allowed (prevents verification spam)."""
+    recent_checked_claim_ids: list[str] = field(default_factory=list)
+    """Short memory of claim IDs already checked recently."""
+    scarcity_streak: int = 0
+    """Consecutive ticks under severe scarcity; can trigger irreversible degradation."""
+    # --- external computational modulation state ---
+    threat_load: float = 0.35
+    """Threat-processing load from external pressure and uncertainty."""
+    social_cohesion_signal: float = 0.45
+    """Estimated social reliability signal that supports cooperative choices."""
+    reward_signal: float = 0.50
+    """Recent reward trend signal that supports exploratory behavior."""
+    anomaly_aversion: float = 0.25
+    """Suspicion/sanction bias that rises after betrayal or contradiction exposure."""
+    system_noise: float = 0.20
+    """Internal processing noise: increases confusion and taxes compute/energy."""
+    threat_sensitivity: float = 1.0
+    """Agent-specific sensitivity to threat spikes."""
+    cohesion_sensitivity: float = 1.0
+    """Agent-specific sensitivity to social cohesion shifts."""
+    reward_sensitivity: float = 1.0
+    """Agent-specific sensitivity to reward trend changes."""
+    noise_sensitivity: float = 1.0
+    """Agent-specific sensitivity to system noise/backlog effects."""
 
     def identity_signature(self) -> dict[str, float]:
         return {
@@ -140,4 +165,20 @@ class AgentState:
             "compute_exhausted": self.compute_exhausted,
             "consecutive_distortions": self.consecutive_distortions,
             "failed_verifications": self.failed_verifications,
+            "verification_cooldown": self.verification_cooldown,
+            "scarcity_streak": self.scarcity_streak,
+        }
+
+    def modulation_signature(self) -> dict[str, float]:
+        """Snapshot of external computational modulation for behavior analysis."""
+        return {
+            "threat_load": round(self.threat_load, 4),
+            "social_cohesion_signal": round(self.social_cohesion_signal, 4),
+            "reward_signal": round(self.reward_signal, 4),
+            "anomaly_aversion": round(self.anomaly_aversion, 4),
+            "system_noise": round(self.system_noise, 4),
+            "threat_sensitivity": round(self.threat_sensitivity, 4),
+            "cohesion_sensitivity": round(self.cohesion_sensitivity, 4),
+            "reward_sensitivity": round(self.reward_sensitivity, 4),
+            "noise_sensitivity": round(self.noise_sensitivity, 4),
         }

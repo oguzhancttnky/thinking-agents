@@ -70,8 +70,12 @@ class OllamaAdapter:
         # timeout=None means wait indefinitely — correct for a local single-GPU Ollama
         req_timeout = timeout_s if timeout_s and timeout_s > 0 else None
         
-        self._logger.info("OLLAMA request  model=%s prompt_len=%d", self._settings.llm_model, len(prompt))
-        self._logger.info("OLLAMA prompt:\n%s", prompt)
+        self._logger.info(
+            "OLLAMA request  model=%s prompt_len=%d",
+            self._settings.llm_model,
+            len(prompt),
+        )
+        self._logger.debug("OLLAMA prompt:\n%s", prompt)
         
         try:
             resp = requests.post(url, json=payload, timeout=req_timeout)
@@ -88,8 +92,12 @@ class OllamaAdapter:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         response_text = str(data.get("response", "")).strip()
         
-        self._logger.info("OLLAMA response latency=%.0fms tokens~%d", latency_ms, len(response_text) // 4)
-        self._logger.info("OLLAMA response_text:\n%s", response_text)
+        self._logger.info(
+            "OLLAMA response latency=%.0fms tokens~%d",
+            latency_ms,
+            len(response_text) // 4,
+        )
+        self._logger.debug("OLLAMA response_text:\n%s", response_text)
         
         return response_text, latency_ms
 

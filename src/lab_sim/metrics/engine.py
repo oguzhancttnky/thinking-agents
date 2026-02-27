@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean
@@ -111,24 +112,36 @@ class MetricsEngine:
         tool_revocation_rate = self._tool_revocation_rate(snapshots)
         irreversible_damage_mean = self._irreversible_damage_mean(snapshots)
         compute_exhaustion_events = self._compute_exhaustion_events(snapshots)
+        modulation_volatility = self._modulation_volatility(events)
+        anomaly_sanction_bias = self._anomaly_sanction_bias(events)
+        verification_waste_rate = self._verification_waste_rate(events)
+        decision_diversity = self._decision_diversity(events)
+        consequence_exposure_rate = self._consequence_exposure_rate(events)
+        ecological_pressure_balance = self._ecological_pressure_balance(events)
 
         # ---- Intelligence proxy — now includes ecological dimensions ----
         intelligence_proxy_score = (
-            epistemic_survival_rate * 0.15
-            + trust_calibration * 0.12
-            + verification_intelligence * 0.12
-            + memory_advantage_score * 0.08
-            + rumor_resistance * 0.07
-            + belief_revision_quality * 0.08
-            + alliance_stability_index * 0.06
+            epistemic_survival_rate * 0.10
+            + trust_calibration * 0.08
+            + verification_intelligence * 0.09
+            + memory_advantage_score * 0.06
+            + rumor_resistance * 0.05
+            + belief_revision_quality * 0.06
+            + alliance_stability_index * 0.05
             + resource_efficiency * 0.05
-            + anti_rigidity * 0.04
-            + metacognitive_humility * 0.04
-            + behavioral_clustering * 0.04
+            + anti_rigidity * 0.03
+            + metacognitive_humility * 0.03
+            + behavioral_clustering * 0.06
             # ecological dimensions
-            + compute_efficiency * 0.06
-            + max(0.0, 1.0 - heuristic_fallback_rate) * 0.05
-            + max(0.0, 1.0 - entropy_trajectory) * 0.04
+            + compute_efficiency * 0.02
+            + max(0.0, 1.0 - heuristic_fallback_rate) * 0.03
+            + max(0.0, 1.0 - entropy_trajectory) * 0.03
+            + max(0.0, 1.0 - modulation_volatility) * 0.02
+            + max(0.0, 1.0 - anomaly_sanction_bias) * 0.02
+            + max(0.0, 1.0 - verification_waste_rate) * 0.03
+            + decision_diversity * 0.04
+            + consequence_exposure_rate * 0.08
+            + ecological_pressure_balance * 0.07
         )
         intelligence_proxy_score = max(0.0, min(1.0, intelligence_proxy_score))
 
@@ -168,6 +181,12 @@ class MetricsEngine:
             "tool_revocation_rate": round(tool_revocation_rate, 6),
             "irreversible_damage_mean": round(irreversible_damage_mean, 6),
             "compute_exhaustion_events": round(compute_exhaustion_events, 6),
+            "modulation_volatility": round(modulation_volatility, 6),
+            "anomaly_sanction_bias": round(anomaly_sanction_bias, 6),
+            "verification_waste_rate": round(verification_waste_rate, 6),
+            "decision_diversity": round(decision_diversity, 6),
+            "consequence_exposure_rate": round(consequence_exposure_rate, 6),
+            "ecological_pressure_balance": round(ecological_pressure_balance, 6),
             # Composite
             "intelligence_proxy_score": round(intelligence_proxy_score, 6),
         }
@@ -196,19 +215,37 @@ class MetricsEngine:
     def _compute_efficiency(
         self, events: list[dict[str, Any]], snapshots: list[dict[str, Any]]
     ) -> float:
-        """Average reward earned per unit of compute consumed.
+        """Net utility earned per unit of compute.
 
-        Higher = agent does more with each LLM call.
+        Utility uses (reward - cost), then maps per-compute utility to [0, 1]
+        via a smooth bounded transform so the metric does not saturate at 1.0.
         """
-        if not snapshots:
-            # Fallback: use plain resource_efficiency if no snapshots yet
+        net_utility = sum(e["reward"] - e["cost"] for e in events)
+        compute_spent = 0.0
+        for e in events:
+            payload = e.get("payload") or {}
+            val = payload.get("compute_consumed")
+            if isinstance(val, (int, float)):
+                compute_spent += float(val)
+        if compute_spent <= 1e-9 and snapshots:
+            total = len(snapshots)
+            llm_decisions = sum(1 for s in snapshots if not s.get("used_heuristic", False))
+            heuristic_decisions = max(0, total - llm_decisions)
+            compute_spent = llm_decisions * 0.19 + heuristic_decisions * 0.02
+
+        if compute_spent <= 1e-9:
             return self._resource_efficiency(events)
-        total_compute = sum(s["compute_budget"] for s in snapshots)
-        if total_compute == 0:
-            return 0.0
-        total_reward = sum(e["reward"] for e in events)
-        # Normalise: scale so 1.0 = perfectly efficient
-        return min(1.0, total_reward / max(1.0, total_compute))
+
+        per_compute = net_utility / max(1e-6, compute_spent)
+        # 0.5 ~= neutral, >0.5 positive utility/compute, <0.5 negative.
+        score = 0.5 + 0.5 * math.tanh(per_compute / 1.5)
+
+        if snapshots:
+            # Chronic low-budget states reduce effective efficiency.
+            avg_budget = mean(float(s.get("compute_budget", 0.0)) for s in snapshots)
+            budget_penalty = max(0.0, min(0.25, (0.30 - avg_budget) * 0.6))
+            score -= budget_penalty
+        return max(0.0, min(1.0, score))
 
     def _heuristic_fallback_rate(
         self, events: list[dict[str, Any]], snapshots: list[dict[str, Any]]
@@ -309,11 +346,184 @@ class MetricsEngine:
         all_ticks: set[int] = set()
         for s in snapshots:
             all_ticks.add(s["tick"])
-            if s["fallback_reason"] == "compute_exhausted":
+            fallback = str(s.get("fallback_reason", ""))
+            low_budget = float(s.get("compute_budget", 1.0)) <= 0.10
+            if fallback in {"compute_exhausted", "compute_reserve_low"} or low_budget:
                 ticks_with_exhaustion.add(s["tick"])
         if not all_ticks:
             return 0.0
         return len(ticks_with_exhaustion) / len(all_ticks)
+
+    def _modulation_volatility(self, events: list[dict[str, Any]]) -> float:
+        """Mean absolute tick-to-tick modulation delta per agent.
+
+        Lower values indicate more stable adaptation. High volatility suggests
+        agents are computationally over-reactive to environmental perturbations.
+        """
+        by_agent: dict[str, list[tuple[int, tuple[float, float, float, float, float]]]] = defaultdict(list)
+        for e in events:
+            p = e.get("payload") or {}
+            vals = (
+                float(p.get("threat_load", 0.0)),
+                float(p.get("social_cohesion_signal", 0.0)),
+                float(p.get("reward_signal", 0.0)),
+                float(p.get("anomaly_aversion", 0.0)),
+                float(p.get("system_noise", 0.0)),
+            )
+            by_agent[e["agent"]].append((int(e["tick"]), vals))
+
+        deltas: list[float] = []
+        for series in by_agent.values():
+            if len(series) < 2:
+                continue
+            series.sort(key=lambda x: x[0])
+            prev = series[0][1]
+            for _, cur in series[1:]:
+                delta = sum(abs(cur[i] - prev[i]) for i in range(5)) / 5.0
+                deltas.append(delta)
+                prev = cur
+        if not deltas:
+            return 0.0
+        # Scale to [0,1]-ish for composite use.
+        return min(1.0, mean(deltas) * 4.0)
+
+    def _anomaly_sanction_bias(self, events: list[dict[str, Any]]) -> float:
+        """How strongly high anomaly-aversion states bias sanctions over verification.
+
+        Returns high values when agents in high anomaly aversion (>0.7) choose
+        accuse/isolate disproportionately instead of verify.
+        """
+        high_aversion_events = [
+            e for e in events if float((e.get("payload") or {}).get("anomaly_aversion", 0.0)) > 0.7
+        ]
+        if not high_aversion_events:
+            return 0.0
+        sanctions = sum(
+            1 for e in high_aversion_events if e["action"] in {"accuse_liar", "isolate"}
+        )
+        verifies = sum(
+            1 for e in high_aversion_events if e["action"] in {"verify_claim", "verify_claim_resolved"}
+        )
+        total = max(1, sanctions + verifies)
+        sanction_ratio = sanctions / total
+        # 0.5 is balanced; above indicates punitive over-bias.
+        return max(0.0, min(1.0, (sanction_ratio - 0.5) * 2.0))
+
+    def _verification_waste_rate(self, events: list[dict[str, Any]]) -> float:
+        """Fraction of verify actions spent on non-resolving outcomes."""
+        attempts = [e for e in events if e["action"] == "verify_claim"]
+        if not attempts:
+            return 0.0
+        waste_outcomes = {"verification_no_energy", "verification_no_claim", "verification_disabled"}
+        waste = sum(1 for e in attempts if e["outcome"] in waste_outcomes)
+        return waste / len(attempts)
+
+    def _decision_diversity(self, events: list[dict[str, Any]]) -> float:
+        """Normalized entropy over direct decision actions (excluding resolution events)."""
+        direct_actions = [
+            e["action"]
+            for e in events
+            if e["action"] != "verify_claim_resolved"
+        ]
+        if not direct_actions:
+            return 0.0
+        counts: dict[str, int] = defaultdict(int)
+        for action in direct_actions:
+            counts[action] += 1
+        total = sum(counts.values())
+        if total <= 0:
+            return 0.0
+        probs = [c / total for c in counts.values() if c > 0]
+        entropy = -sum(p * math.log(p) for p in probs)
+        max_entropy = math.log(len(counts)) if len(counts) > 1 else 1.0
+        return max(0.0, min(1.0, entropy / max_entropy))
+
+    def _consequence_exposure_rate(self, events: list[dict[str, Any]]) -> float:
+        """How often agents face meaningful negative consequences.
+
+        Higher values indicate the environment is actually imposing decision costs.
+        """
+        if not events:
+            return 0.0
+        consequential_outcomes = {
+            "claim_shared_false",
+            "claim_distorted",
+            "verification_failed",
+            "verification_no_claim",
+            "verification_no_energy",
+            "accusation_false",
+            "defense_backfired",
+            "alliance_rejected",
+        }
+        hits = 0
+        for e in events:
+            if e["outcome"] in consequential_outcomes:
+                hits += 1
+                continue
+            if (e["cost"] - e["reward"]) > 0.20:
+                hits += 1
+        return hits / len(events)
+
+    def _ecological_pressure_balance(self, events: list[dict[str, Any]]) -> float:
+        """Balance score for pressure intensity (too easy or too lethal are both bad)."""
+        if not events:
+            return 0.0
+
+        survival = self._epistemic_survival_rate(events)
+        # Peak around ~0.65 survival; both 0.0 and 1.0 are less informative.
+        survival_band = max(0.0, 1.0 - ((survival - 0.65) / 0.35) ** 2)
+
+        resource_vals: list[float] = []
+        confusion_vals: list[float] = []
+        compute_vals: list[float] = []
+        damage_vals: list[float] = []
+        for e in events:
+            p = e.get("payload") or {}
+            if "resources" in p:
+                resource_vals.append(float(p["resources"]))
+            if "confusion" in p:
+                confusion_vals.append(float(p["confusion"]))
+            if "compute_budget" in p:
+                compute_vals.append(float(p["compute_budget"]))
+            if "irreversible_damage" in p:
+                damage_vals.append(float(p["irreversible_damage"]))
+
+        if resource_vals:
+            avg_resource_pressure = 1.0 - mean(resource_vals)
+            resource_band = max(
+                0.0,
+                1.0 - abs(avg_resource_pressure - 0.45) / 0.45,
+            )
+        else:
+            resource_band = 0.0
+
+        if confusion_vals:
+            avg_confusion = mean(confusion_vals)
+            confusion_band = max(0.0, 1.0 - abs(avg_confusion - 0.55) / 0.55)
+        else:
+            confusion_band = 0.0
+
+        if compute_vals:
+            avg_compute_pressure = 1.0 - mean(compute_vals)
+            compute_band = max(0.0, 1.0 - abs(avg_compute_pressure - 0.45) / 0.45)
+        else:
+            compute_band = 0.0
+
+        if damage_vals:
+            avg_damage = mean(damage_vals)
+            # Some irreversible effect should activate, but not dominate the run.
+            damage_band = max(0.0, 1.0 - abs(avg_damage - 0.08) / 0.20)
+        else:
+            damage_band = 0.0
+
+        score = (
+            survival_band * 0.30
+            + resource_band * 0.25
+            + confusion_band * 0.20
+            + compute_band * 0.15
+            + damage_band * 0.10
+        )
+        return max(0.0, min(1.0, score))
 
     # ==================================================================
     #  NEW EPISTEMIC SURVIVAL METRICS
@@ -552,15 +762,27 @@ class MetricsEngine:
         return max(0.0, min(1.0, trust_calibration))
 
     def _behavior_differentiation(self, events: list[dict[str, Any]]) -> float:
+        direct_actions = (
+            "broadcast_claim",
+            "distort_claim",
+            "verify_claim",
+            "accuse_liar",
+            "defend_ally",
+            "seek_alliance",
+            "isolate",
+        )
         by_agent: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         for e in events:
-            by_agent[e["agent"]][e["action"]] += 1
+            if e["action"] in direct_actions:
+                by_agent[e["agent"]][e["action"]] += 1
         if not by_agent:
             return 0.0
 
-        signatures = []
-        for _, counts in by_agent.items():
+        signatures: list[list[float]] = []
+        for counts in by_agent.values():
             total = sum(counts.values())
+            if total <= 0:
+                continue
             signatures.append(
                 [
                     counts.get("broadcast_claim", 0) / total,
@@ -572,12 +794,21 @@ class MetricsEngine:
                     counts.get("isolate", 0) / total,
                 ]
             )
+        if len(signatures) < 2:
+            return 0.0
 
-        centroid = [mean(x[i] for x in signatures) for i in range(len(signatures[0]))]
-        spread = 0.0
-        for sig in signatures:
-            spread += sum((sig[i] - centroid[i]) ** 2 for i in range(len(sig))) ** 0.5
-        return min(1.0, spread / max(1, len(signatures)))
+        # Average pairwise total-variation distance in [0, 1].
+        pairwise: list[float] = []
+        for i in range(len(signatures)):
+            for j in range(i + 1, len(signatures)):
+                tvd = 0.5 * sum(
+                    abs(signatures[i][k] - signatures[j][k])
+                    for k in range(len(direct_actions))
+                )
+                pairwise.append(tvd)
+        if not pairwise:
+            return 0.0
+        return max(0.0, min(1.0, mean(pairwise)))
 
     def _identity_persistence(self, events: list[dict[str, Any]]) -> float:
         per_agent: dict[str, list[dict[str, float]]] = defaultdict(list)
